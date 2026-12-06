@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Sound Pong</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: system-ui, sans-serif;
+    overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 14px; padding: 16px; background: #000; text-align: center; }
+  #start button { font-size: 20px; padding: 14px 28px; border: 0; border-radius: 12px; background: #2a7; color: #fff; }
+  #dbgBtn { position: fixed; top: 8px; right: 8px; padding: 6px 10px; font-size: 12px; border: 0;
+    border-radius: 6px; background: #333; color: #ccc; }
+  #dbg { position: fixed; top: 44px; left: 8px; right: 8px; margin: 0; padding: 8px; display: none; pointer-events: none;
+    background: rgba(0,0,0,.8); color: #9f9; font: 11px/1.45 ui-monospace, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="dbgBtn">debug</button>
+<pre id="dbg"></pre>
+<div id="start">
+  <h2>Sound Pong</h2>
+  <p>Lay the phones top-to-top, volume up, silent mode off.<br>Pick a different player on each phone.</p>
+  <button data-p="1">Player 1 (serves first)</button>
+  <button data-p="2">Player 2</button>
+  <p id="err" style="color:#f66"></p>
+</div>
+<script>
+'use strict';
+// ============ Modem parameters (the tuning notes explain each one) ============
+const BIT_MS = 30;                         // one bit = 30 ms of one tone -> ~33 bit/s
+const PRE_MS = 200;                        // preamble: a steady tone that announces "a frame starts"
+const F_PRE = 2000, F0 = 2600, F1 = 3400;  // Hz. 2-4 kHz is loud on phone speakers and above most room hum
+const THRESH = 0.003;                      // tone amplitude (1.0 = full scale) that counts as "heard"
+const DOMINANCE = 2;                       // preamble must be 2x the data tones: broadband noise never qualifies
+const VOLUME = 0.8;                        // < 1 so the tiny speaker doesn't clip and spray harmonics
+const MUTE_TAIL_MS = 200;                  // stay deaf this long after sending: room echo + mic latency
+const MSG_BALL = 0x42, MSG_MISS = 0x4D;    // 'B' and 'M': easy to recognise in the debug overlay
+const PAYLOAD_LEN = { [MSG_BALL]: 3, [MSG_MISS]: 1 };
+
+// ============ Game constants (court is always 360 units wide; height follows the screen) ============
+const W = 360, R = 8, PW = 80, PH = 12, VMAX = 700, SERVE_V = 300, LOST_MS = 10000;
+let H = 640, PY = 590, scale = 1;
+
+let ctx, SR, BIT, WIN, HOP, micNodes;      // sizes are in samples: they depend on the device's sample rate
+let player = 1, ball = null, paddleX = W / 2, scoreMe = 0, scoreThem = 0, waitingSince = 0, toast = null;
+let txChain = Promise.resolve(), txBusy = false, muteUntil = 0;
+const rx = { state: 'idle', buf: [], preHops: 0, need: 0 };
+const dbg = { on: false, levels: [0, 0, 0], frame: [0, 0, 1], bits: '-', msg: '-', crc: '-', sent: '-', ok: 0, bad: 0 };
+const cv = document.getElementById('c');
+
+// ============================== SENDING ==============================
+
+// CRC-8 (polynomial 0x07). WHY a CRC and not a plain sum: a sum misses errors
+// that cancel out (+1 in one byte, -1 in another). A CRC catches every 1- and
+// 2-bit error and any burst of up to 8 flipped bits, which is what a cough or
+// a door slam does to a few consecutive bits.
+function checksum(bytes) {
+  let crc = 0;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ 0x07) & 0xFF : (crc << 1) & 0xFF;
+  }
+  return crc;
+}
+
+// Frame = [type][payload...][crc], sent MSB first. The preamble is not part of
+// the bits: it is a third frequency (added in playTones). Because data never
+// uses that frequency, the moment it stops is an unambiguous "bit 0 starts NOW"
+// marker, so we need no sync word and no start/stop bits.
+function encodeFrame(type, payload) {
+  const bytes = [type, ...payload];
+  bytes.push(checksum(bytes));
+  const bits = [];
+  for (const b of bytes) for (let i = 7; i >= 0; i--) bits.push((b >> i) & 1);
+  return { bytes, bits };
+}
+
+// One oscillator whose frequency jumps at exact audio-clock times.
+// WHY one oscillator: changing its frequency keeps the waveform continuous, so
+// there is no click at bit edges (a click is broadband noise that leaks into
+// every Goertzel bin). WHY setValueAtTime: JS timers jitter by milliseconds,
+// the audio clock is sample-accurate, so every bit gets exactly BIT_MS.
+function playTones(bits) {
+  return new Promise(resolve => {
+    const t0 = ctx.currentTime + 0.05, bitS = BIT_MS / 1000, preS = PRE_MS / 1000;
+    const end = t0 + preS + bits.length * bitS;
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.frequency.setValueAtTime(F_PRE, t0);
+    bits.forEach((b, i) => osc.frequency.setValueAtTime(b ? F1 : F0, t0 + preS + i * bitS));
+    // 5 ms fades: switching a speaker on/off instantly is also a click.
+    gain.gain.setValueAtTime(0, t0);
+    gain.gain.linearRampToValueAtTime(VOLUME, t0 + 0.005);
+    gain.gain.setValueAtTime(VOLUME, end - 0.005);
+    gain.gain.linearRampToValueAtTime(0, end);
+    osc.connect(gain).connect(ctx.destination);
+    // Our speaker is centimetres from our mic and would drown out everything,
+    // so the receiver ignores the mic until the sound (and its echo) is gone.
+    muteUntil = end + MUTE_TAIL_MS / 1000;
+    txBusy = true;
+    osc.onended = () => { txBusy = false; resolve(); };
+    osc.start(t0);
+    osc.stop(end + 0.01);
+  });
+}
+
+// Queue frames so two messages never overlap in the air (e.g. MISS then the re-serve).
+function send(type, payload, label) {
+  const { bits } = encodeFrame(type, payload);
+  dbg.sent = label;
+  return (txChain = txChain.then(() => playTones(bits)));
+}
+
+// Squeeze the ball into 3 bytes. WHY this coarse is fine: the other phone only
+// needs a starting point, not a replay. 1/255 of the width is 1.4 units, smaller
+// than the ball, so nobody can see the rounding.
+function quantizeBall(b) {
+  const q = v => Math.max(0, Math.min(255, Math.round(v)));
+  return [q(b.x / W * 255), q(b.vx / VMAX * 127 + 128), q(-b.vy / VMAX * 255)];
+}
+// The phones lie top-to-top, facing opposite ways: my left is your right, so
+// x and vx are mirrored. The ball enters from the top, moving down.
+function dequantizeBall([qx, qvx, qvy]) {
+  return { x: W - qx / 255 * W, y: -R, vx: -(qvx - 128) / 127 * VMAX, vy: qvy / 255 * VMAX };
+}
+
+// ============================== RECEIVING ==============================
+
+// Goertzel = one bin of a DFT, computed by a 2-tap resonator. WHY not an FFT:
+// we only care about 3 frequencies; Goertzel costs O(N) per frequency, needs no
+// buffers, and the frequency doesn't have to land on an FFT bin. A tone at
+// `freq` makes the resonator's energy grow with every sample, other tones
+// keep cancelling themselves out, so the result measures only `freq`.
+function goertzel(s, start, end, freq) {
+  const coeff = 2 * Math.cos(2 * Math.PI * freq / SR);
+  let s1 = 0, s2 = 0;
+  for (let i = start; i < end; i++) { const s0 = s[i] + coeff * s1 - s2; s2 = s1; s1 = s0; }
+  // That expression is |DFT bin|^2. A sine of amplitude A gives |bin| = A*N/2,
+  // so scaling by 2/N returns A itself: comparable across window lengths.
+  return 2 * Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2)) / (end - start);
+}
+
+async function listen() {
+  // Turn OFF the phone's voice processing: echo cancellation would subtract the
+  // tones as "echo", noise suppression treats steady tones as noise and erases
+  // them, and auto-gain would make THRESH meaningless.
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const src = ctx.createMediaStreamSource(stream);
+  // ScriptProcessor is deprecated but works everywhere incl. iOS Safari and needs
+  // no second file (AudioWorklet would). Its output stays silent; it must reach
+  // the destination or Chrome never calls it, and we keep a reference because
+  // some browsers garbage-collect it otherwise and the mic silently stops.
+  const proc = ctx.createScriptProcessor(2048, 1, 1);
+  proc.onaudioprocess = e => onSamples(e.inputBuffer.getChannelData(0));
+  src.connect(proc);
+  proc.connect(ctx.destination);
+  micNodes = [stream, src, proc];
+}
+
+function resetRx() { rx.state = 'idle'; rx.buf = []; rx.preHops = 0; }
+
+// Receiver state machine, fed every ~45 ms with fresh mic samples:
+//   idle --(preamble long enough)--> pre --(preamble stops)--> data --(all bits)--> idle
+function onSamples(input) {
+  if (ctx.currentTime < muteUntil) return resetRx();
+  for (let i = 0; i < input.length; i++) rx.buf.push(input[i]);
+  for (;;) {
+    if (rx.state === 'data') {
+      // Bits are located purely by counting samples from the preamble edge,
+      // so here we only wait until enough audio has arrived.
+      if (rx.buf.length < rx.need * BIT) return;
+      const bits = decodeBits(rx.buf, rx.need);
+      if (rx.need === 8) { // only the type byte so far: it tells us how long the frame is
+        const len = PAYLOAD_LEN[toBytes(bits)[0]];
+        if (len === undefined) { reject(bits, 'unknown type'); resetRx(); return; }
+        rx.need = (len + 2) * 8;
+        continue;
+      }
+      handleFrame(bits);
+      rx.buf.splice(0, rx.need * BIT);
+      rx.state = 'idle'; rx.preHops = 0;
+      continue;
+    }
+    if (rx.buf.length < WIN) return;
+    // Slide a 10 ms window in 5 ms steps and measure all three tones.
+    const lv = [F_PRE, F0, F1].map(f => goertzel(rx.buf, 0, WIN, f));
+    dbg.levels = dbg.levels.map((old, i) => Math.max(lv[i], old * 0.97)); // peak-hold: readable meter
+    const data = Math.max(lv[1], lv[2]);
+    const isPre = lv[0] > THRESH && lv[0] > DOMINANCE * data;
+    if (rx.state === 'idle') {
+      rx.preHops = isPre ? rx.preHops + 1 : 0;
+      // Demand half the preamble *without a gap*: a whistle, a clinking glass or a
+      // vowel of speech rarely holds exactly 2000 Hz for 100 ms.
+      if (rx.preHops * HOP >= SR * PRE_MS / 2000) rx.state = 'pre';
+    } else if (!isPre) {
+      // State 'pre' and the preamble just stopped somewhere inside this window.
+      // Dropping half a window (=HOP, below) puts buf[0] at our best guess for
+      // the start of bit 0; decodeBits tolerates ~20% of a bit of error.
+      // If it was only a stray tone, the "bits" are noise and the type byte or
+      // the checksum rejects them, so no extra check is needed here.
+      rx.state = 'data'; rx.need = 8;
+    }
+    rx.buf.splice(0, HOP);
+  }
+}
+
+// Audio -> bits. Bit i lives at samples [i*BIT, (i+1)*BIT). We only listen to
+// its middle 60%: the edges are where our timing guess may be off and where the
+// echo of the PREVIOUS bit still rings. WHY compare F1 vs F0 instead of using a
+// threshold: the ratio doesn't care how loud or far away the other phone is.
+function decodeBits(s, n) {
+  const bits = [];
+  let sum0 = 0, n0 = 0, sum1 = 0, n1 = 0, worst = Infinity;
+  for (let i = 0; i < n; i++) {
+    const a = i * BIT + Math.round(BIT * 0.2), b = i * BIT + Math.round(BIT * 0.8);
+    const e0 = goertzel(s, a, b, F0), e1 = goertzel(s, a, b, F1);
+    bits.push(e1 > e0 ? 1 : 0);
+    if (e1 > e0) { sum1 += e1; n1++; } else { sum0 += e0; n0++; }
+    worst = Math.min(worst, Math.max(e0, e1) / (Math.min(e0, e1) + 1e-9)); // closest call in the frame
+  }
+  dbg.frame = [sum0 / (n0 || 1), sum1 / (n1 || 1), worst];
+  return bits;
+}
+
+function toBytes(bits) {
+  const out = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) out.push(bits.slice(i, i + 8).reduce((acc, b) => acc * 2 + b, 0));
+  return out;
+}
+const hex = n => '0x' + n.toString(16).padStart(2, '0');
+const showToast = (text, color) => { toast = { text, color, until: performance.now() + 2500 }; };
+
+function reject(bits, why) {
+  dbg.bits = bits.join('').replace(/(.{8})(?=.)/g, '$1 ');
+  dbg.msg = 'DROPPED: ' + why; dbg.bad++;
+  showToast(`Garbled message dropped (${why})`, '#f55');
+}
+
+function handleFrame(bits) {
+  const bytes = toBytes(bits), body = bytes.slice(0, -1), got = bytes[bytes.length - 1], want = checksum(body);
+  dbg.crc = `${got === want ? 'OK' : 'FAIL'}  got ${hex(got)}  computed ${hex(want)}`;
+  if (got !== want) return reject(bits, 'checksum fail');
+  dbg.bits = bits.join('').replace(/(.{8})(?=.)/g, '$1 ');
+  dbg.ok++;
+  const [type, ...p] = body;
+  if (type === MSG_BALL) {
+    ball = dequantizeBall(p);
+    dbg.msg = `BALL_CROSS x=${p[0]} vx=${p[1] - 128} vy=${p[2]}`;
+  } else if (type === MSG_MISS) {
+    // The payload is the absolute score, not "+1": if one MISS gets lost, the
+    // next one still sets the right number.
+    scoreMe = p[0]; waitingSince = performance.now();
+    dbg.msg = `MISS -> my score = ${p[0]}`;
+    showToast('Point for you!', '#5f5');
+  }
+}
+
+// ============================== GAME ==============================
+
+function serve() { ball = { x: paddleX, y: PY - R - 2, vx: (Math.random() - 0.5) * 300, vy: -SERVE_V }; }
+const lostBall = () => !ball && !txBusy && rx.state !== 'data' && performance.now() - waitingSince > LOST_MS;
+
+// Between events each phone simulates only its own half. Nothing is sent while
+// the ball moves: the other phone doesn't need to know until it crosses over.
+function updateGame(dt) {
+  if (!ball) return;
+  ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+  if (ball.x < R) { ball.x = R; ball.vx = Math.abs(ball.vx); }
+  if (ball.x > W - R) { ball.x = W - R; ball.vx = -Math.abs(ball.vx); }
+  // Only hit while falling (vy > 0), so the ball can't get stuck inside the paddle.
+  if (ball.vy > 0 && ball.y + R >= PY && ball.y - R <= PY + PH && Math.abs(ball.x - paddleX) <= PW / 2 + R) {
+    ball.vy = -Math.min(VMAX, ball.vy * 1.05);
+    // Hitting with the paddle's edge angles the ball: that's how players aim.
+    ball.vx = Math.max(-VMAX, Math.min(VMAX, ball.vx + (ball.x - paddleX) / (PW / 2) * 200));
+    ball.y = PY - R;
+  }
+  if (ball.y < -R && ball.vy < 0) {
+    // Fully out of the top: it belongs to the other phone now. The ~1.4 s the
+    // message takes to play is simply the ball's flight time between the phones.
+    const q = quantizeBall(ball);
+    send(MSG_BALL, q, `BALL_CROSS x=${q[0]} vx=${q[1] - 128} vy=${q[2]}`);
+    ball = null; waitingSince = performance.now();
+  } else if (ball.y > H + R) {
+    scoreThem++; ball = null; waitingSince = performance.now();
+    showToast('Missed!', '#fa5');
+    // Tell the other phone, then re-serve from our side once the message is out.
+    send(MSG_MISS, [scoreThem & 255], `MISS score=${scoreThem}`).then(() => setTimeout(serve, 1000));
+  }
+}
+
+function draw() {
+  const g = cv.getContext('2d'), d = window.devicePixelRatio || 1;
+  g.setTransform(scale * d, 0, 0, scale * d, 0, 0);
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  g.strokeStyle = '#555'; g.setLineDash([6, 6]);
+  g.beginPath(); g.moveTo(0, 1); g.lineTo(W, 1); g.stroke(); g.setLineDash([]);
+  g.textAlign = 'center'; g.fillStyle = '#555'; g.font = '12px system-ui';
+  g.fillText('▲ other phone ▲', W / 2, 20);
+  g.fillStyle = '#444'; g.font = 'bold 56px system-ui'; g.fillText(`${scoreMe} : ${scoreThem}`, W / 2, H / 2);
+  g.font = '14px system-ui'; g.fillText('you          them', W / 2, H / 2 + 24);
+  g.fillStyle = player === 1 ? '#4cf' : '#fc4'; g.fillRect(paddleX - PW / 2, PY, PW, PH);
+  if (ball) { g.fillStyle = '#fff'; g.beginPath(); g.arc(ball.x, ball.y, R, 0, Math.PI * 2); g.fill(); }
+  const status = txBusy ? '♪ sending…' : rx.state === 'data' ? '♪ receiving…' : lostBall() ? 'No ball for a while: tap to serve' : '';
+  g.fillStyle = '#8af'; g.font = '16px system-ui'; g.fillText(status, W / 2, H / 2 + 64);
+  if (toast && performance.now() < toast.until) {
+    g.fillStyle = toast.color; g.font = 'bold 20px system-ui'; g.fillText(toast.text, W / 2, H / 2 - 72);
+  }
+}
+
+function updateDebug() {
+  const dB = v => (20 * Math.log10(v + 1e-6)).toFixed(0).padStart(4) + ' dB';
+  const bar = v => '█'.repeat(Math.max(0, Math.min(24, Math.round((20 * Math.log10(v + 1e-6) + 80) / 3))));
+  const L = dbg.levels, F = dbg.frame;
+  document.getElementById('dbg').textContent =
+`player ${player}  rx: ${rx.state}  tx: ${txBusy ? 'SENDING' : 'idle'}  ${SR} Hz
+live  PRE ${F_PRE} ${dB(L[0])} ${bar(L[0])}
+      F0  ${F0} ${dB(L[1])} ${bar(L[1])}
+      F1  ${F1} ${dB(L[2])} ${bar(L[2])}
+      threshold ${dB(THRESH)}
+last frame: F0 ${dB(F[0])}  F1 ${dB(F[1])}  closest bit ${(20 * Math.log10(F[2])).toFixed(1)} dB
+last bits : ${dbg.bits}
+decoded   : ${dbg.msg}
+checksum  : ${dbg.crc}   (ok ${dbg.ok} / dropped ${dbg.bad})
+last sent : ${dbg.sent}`;
+}
+
+let lastT = 0;
+function loop(t) {
+  const dt = Math.min(0.03, (t - (lastT || t)) / 1000); // cap: a slow frame must not let the ball tunnel through the paddle
+  lastT = t;
+  updateGame(dt); draw();
+  if (dbg.on) updateDebug();
+  requestAnimationFrame(loop);
+}
+
+// ============================== UI GLUE ==============================
+
+function resize() {
+  const d = window.devicePixelRatio || 1;
+  cv.width = cv.clientWidth * d; cv.height = cv.clientHeight * d;
+  // Width is fixed at 360 units, height follows the screen. Only x/vx/vy cross
+  // the air, never y, so the two phones may have different heights.
+  scale = cv.clientWidth / W; H = cv.clientHeight / scale; PY = H - 50;
+}
+window.addEventListener('resize', resize);
+resize();
+
+const movePaddle = e => { paddleX = Math.max(PW / 2, Math.min(W - PW / 2, e.clientX / scale)); };
+cv.addEventListener('pointermove', movePaddle);
+cv.addEventListener('pointerdown', e => {
+  if (ctx && ctx.state !== 'running') ctx.resume(); // iOS suspends audio after calls / screen lock
+  if (lostBall()) serve();
+  movePaddle(e);
+});
+document.getElementById('dbgBtn').onclick = () => {
+  dbg.on = !dbg.on;
+  document.getElementById('dbg').style.display = dbg.on ? 'block' : 'none';
+};
+
+document.querySelectorAll('#start button').forEach(btn => btn.onclick = async () => {
+  player = +btn.dataset.p;
+  try {
+    // iOS only lets a page make sound if the AudioContext is created/resumed
+    // inside a tap handler. This click IS that tap.
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    ctx.resume();
+    SR = ctx.sampleRate;               // 44100 or 48000: every timing is derived from it
+    BIT = Math.round(SR * BIT_MS / 1000);
+    WIN = Math.round(SR * 0.01); HOP = WIN >> 1;
+    await listen();
+    document.getElementById('start').style.display = 'none';
+    waitingSince = performance.now();
+    if (player === 1) setTimeout(serve, 1500);
+    requestAnimationFrame(loop);
+  } catch (e) {
+    document.getElementById('err').textContent =
+      `Could not open audio/mic: ${e.message}. Serve the page over https (or localhost) and allow the microphone.`;
+  }
+});
+</script>
+</body>
+</html>
